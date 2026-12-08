@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IsuUp 화상교실</title>
+<script src="https://meet.jit.si/external_api.js"></script>
+<style>
+  :root { --bg:#070b1a; --teal:#2dd4bf; --violet:#a78bfa; --txt:#e8edff; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--txt);
+    font-family:'Pretendard','Apple SD Gothic Neo','Malgun Gothic',sans-serif; overflow:hidden; }
+  #bar { height:56px; display:flex; align-items:center; gap:12px; padding:0 16px;
+    background:linear-gradient(90deg,rgba(45,212,191,0.14),rgba(167,139,250,0.10));
+    border-bottom:1px solid rgba(255,255,255,0.08); }
+  #logo { width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,var(--teal),var(--violet));
+    display:flex;align-items:center;justify-content:center;font-size:18px;color:#06231f;font-weight:800;flex-shrink:0; }
+  #title { font-size:15px;font-weight:700;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+  #status { font-size:12px;color:var(--teal);font-weight:600;white-space:nowrap; }
+  .btn { border:none;border-radius:10px;padding:9px 14px;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit; }
+  .btn-cap { background:rgba(45,212,191,0.18);color:var(--teal);border:1px solid rgba(45,212,191,0.4); }
+  .btn-out { background:rgba(239,68,68,0.16);color:#f87171;border:1px solid rgba(239,68,68,0.35); }
+  #meet { position:absolute; top:56px; left:0; right:0; bottom:0; }
+  #meet iframe { width:100%; height:100%; border:0; }
+  #msg { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); text-align:center;
+    color:rgba(255,255,255,0.6); font-size:15px; line-height:1.7; }
+  #perm { position:absolute; left:50%; bottom:18px; transform:translateX(-50%); z-index:5;
+    background:rgba(45,212,191,0.92); color:#06231f; font-size:13px; font-weight:700;
+    padding:9px 16px; border-radius:12px; box-shadow:0 8px 24px -8px rgba(0,0,0,0.5); }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <div id="logo">✓</div>
+    <div id="title">IsuUp 화상교실</div>
+    <span id="status"></span>
+    <button id="capBtn" class="btn btn-cap" style="display:none" title="전체 참가자+참여자 목록을 한 장으로 캡처(이수확인서 첨부)">📸 전체 화면 캡처</button>
+    <button id="outBtn" class="btn btn-out">⨯ 나가기</button>
+  </div>
+  <div id="meet"></div>
+  <!-- 참여자 목록 오버레이 (캡처에 함께 담김) -->
+  <div id="plist" style="display:none;position:absolute;top:64px;right:10px;width:188px;max-height:60%;overflow:auto;z-index:6;background:rgba(7,11,26,0.82);border:1px solid rgba(45,212,191,0.4);border-radius:12px;padding:10px 12px;-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px)">
+    <div style="font-size:12px;font-weight:800;color:#2dd4bf;margin-bottom:6px">👥 참여자 <span id="pcount">0</span>명</div>
+    <div id="pnames" style="font-size:12px;line-height:1.75;color:#e8edff"></div>
+  </div>
+  <div id="msg">화상교실에 연결 중…</div>
+  <div id="perm" style="display:none">📷 브라우저가 카메라·마이크 사용을 물으면 <b>허용</b>을 눌러주세요.</div>
+
+<script>
+(function () {
+  function qp(k){ try { return new URLSearchParams(location.search).get(k) || ''; } catch(e){ return ''; } }
+  var BACKEND = qp('backend'), TOKEN = qp('token'), SC = qp('sc'), SID = qp('sid'),
+      ROOM = qp('room'), ROLE = qp('role'), NAME = qp('name'),
+      STUDENT_ID = qp('studentId'), DEPT = qp('dept'), GRADE = qp('grade'), CLS = qp('cls'),
+      SUBJECT = qp('subject'), TITLE = qp('title');
+  var isHost = (ROLE === 'host');
+
+  var elTitle = document.getElementById('title'), elStatus = document.getElementById('status'),
+      elMsg = document.getElementById('msg'), elPerm = document.getElementById('perm'),
+      capBtn = document.getElementById('capBtn'), outBtn = document.getElementById('outBtn');
+
+  elTitle.textContent = (TITLE || 'IsuUp 화상교실') + (SUBJECT ? (' — ' + SUBJECT) : '');
+  function setStatus(t){ elStatus.textContent = t; }
+
+  // GAS 백엔드로 기록 (no-cors fire-and-forget: 응답은 못 읽지만 서버 기록은 실행됨)
+  function record(action, extra){
+    if (!BACKEND) return;
+    var body = JSON.stringify(Object.assign({ action:action, token:TOKEN, schoolCode:SC, sessionId:SID }, extra || {}));
+    try {
+      fetch(BACKEND, { method:'POST', mode:'no-cors', headers:{ 'Content-Type':'text/plain;charset=utf-8' }, body: body }).catch(function(){});
+    } catch(e){}
+  }
+
+  // ── 앱 내 브라우저(카카오톡 등 웹뷰) 감지 → Jitsi 생성 전에 외부 브라우저로 유도 ──
+  //  웹뷰에서는 카메라·마이크와 진행자 Google 로그인(403 disallowed_useragent)이 막힘
+  function inAppName(){
+    var ua = navigator.userAgent || '';
+    if (/KAKAOTALK/i.test(ua)) return '카카오톡';
+    if (/NAVER\(inapp/i.test(ua)) return '네이버 앱';
+    if (/Instagram/i.test(ua)) return '인스타그램';
+    if (/FBAN|FBAV|FB_IAB/i.test(ua)) return '페이스북';
+    if (/\bLine\//i.test(ua)) return '라인';
+    if (/DaumApps/i.test(ua)) return '다음 앱';
+    if (/everytimeApp/i.test(ua)) return '에브리타임';
+    if (/BAND\//i.test(ua)) return '밴드';
+    if (/Android/i.test(ua) && /; wv\)/.test(ua)) return '앱';
+    if (/iPhone|iPad|iPod/i.test(ua) && /AppleWebKit/i.test(ua) && !/Safari/i.test(ua)) return '앱';
+    return '';
+  }
+  var _inApp = inAppName();
+  if (_inApp) {
+    var url = location.href, ua = navigator.userAgent || '', isIOS = /iPhone|iPad|iPod/i.test(ua), href = '';
+    if (/KAKAOTALK/i.test(ua)) href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(url);
+    else if (/Android/i.test(ua)) href = 'intent://' + url.replace(/^https?:\/\//i, '') + '#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=' + encodeURIComponent(url) + ';end';
+    var tip = isHost
+      ? '선생님이 <b>먼저 입장해 Google·GitHub로 로그인</b>해야 수업방이 열립니다. 일반 브라우저에서 진행해 주세요.'
+      : '로그인 창이 뜨면 <b>로그인하지 말고 닫은 뒤</b> 선생님 입장을 기다리세요.';
+    elMsg.style.cssText = 'position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:calc(100% - 32px);max-width:420px;text-align:left;color:#e8edff;font-size:14px;line-height:1.65;background:#0f1726;border:1px solid rgba(45,212,191,0.4);border-radius:18px;padding:22px 20px';
+    elMsg.innerHTML =
+      '<div style="font-size:17px;font-weight:800;margin-bottom:8px">📱 ' + esc(_inApp) + ' 안에서 열려 있어요</div>' +
+      '<div style="color:rgba(232,237,255,0.8)">앱 안의 브라우저에서는 화상수업의 <b>카메라·마이크와 로그인</b>이 막힙니다. ' + (isIOS ? '<b>사파리</b>' : '<b>크롬</b>') + '에서 열어 주세요.</div>' +
+      '<div style="margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.3);color:#fde68a;font-size:13px">' + tip + '</div>' +
+      (href ? '<a href="' + esc(href) + '" style="display:block;margin-top:16px;padding:13px;border-radius:12px;background:linear-gradient(100deg,#2dd4bf,#a78bfa);color:#06231f;font-weight:800;text-align:center;text-decoration:none">🌐 ' + (isIOS ? '기본 브라우저' : '크롬') + '으로 열기</a>'
+            : '<div style="margin-top:14px;font-size:13px;color:rgba(232,237,255,0.75)">화면의 <b>⋯</b> 또는 <b>공유</b> 메뉴에서 <b>“Safari로 열기”</b>를 누르거나, 아래 링크를 복사해 사파리 주소창에 붙여넣으세요.</div>') +
+      '<button type="button" id="copyLinkBtn" class="btn" style="display:block;width:100%;margin-top:10px;padding:12px;background:rgba(255,255,255,0.06);color:#e8edff;border:1px solid rgba(255,255,255,0.18)">🔗 링크 복사</button>';
+    document.getElementById('copyLinkBtn').onclick = function(){
+      var btn = this;
+      function done(){ btn.textContent = '✓ 복사됨 — 브라우저 주소창에 붙여넣기'; }
+      function fallback(){
+        var ta = document.createElement('textarea'); ta.value = url; ta.style.cssText = 'position:fixed;top:-1000px';
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); done(); } catch(e){ prompt('아래 주소를 복사해 크롬/사파리에서 여세요.', url); }
+        document.body.removeChild(ta);
+      }
+      try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(url).then(done, fallback); return; } } catch(e){}
+      fallback();
+    };
+    setStatus('브라우저 전환 필요');
+    outBtn.addEventListener('click', function(){ try { window.close(); } catch(e){} try { location.href = 'about:blank'; } catch(e){} });
+    return;
+  }
+
+  if (typeof JitsiMeetExternalAPI === 'undefined' || !ROOM) {
+    elMsg.innerHTML = '화상 모듈을 불러오지 못했습니다.<br>네트워크 확인 후 새로고침하거나, 관리자에게 교실 주소를 확인하세요.';
+    return;
+  }
+  elMsg.style.display = 'none';
+  elPerm.style.display = 'block';
+  setTimeout(function(){ elPerm.style.display = 'none'; }, 9000);
+
+  var api = new JitsiMeetExternalAPI('meet.jit.si', {
+    roomName: ROOM,
+    parentNode: document.getElementById('meet'),
+    userInfo: { displayName: NAME || (isHost ? '교사' : '학생') },
+    configOverwrite: { prejoinPageEnabled:false, disableDeepLinking:true, startWithAudioMuted:!isHost, startWithVideoMuted:false },
+    interfaceConfigOverwrite: { MOBILE_APP_PROMO:false }
+  });
+  try { var ifr = api.getIFrame && api.getIFrame(); if (ifr) ifr.setAttribute('allow','camera; microphone; display-capture; autoplay; clipboard-write'); } catch(e){}
+
+  var capTimer = null, left = false, fullCaptured = false, myId = '', _shareStream = null;
+
+  // 참여자 목록 오버레이 갱신 (교사+학생 전원)
+  var elPList = document.getElementById('plist'), elPCount = document.getElementById('pcount'), elPNames = document.getElementById('pnames');
+  function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function renderParticipants(){
+    try {
+      var ps = api.getParticipantsInfo ? (api.getParticipantsInfo() || []) : [];
+      elPCount.textContent = ps.length;
+      elPNames.innerHTML = ps.map(function(p){
+        var nm = p.displayName || p.formattedDisplayName || '참가자';
+        var me = (p.participantId && p.participantId === myId);
+        return '<div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (me ? '🟢 ' : '• ') + esc(nm) + '</div>';
+      }).join('');
+      elPList.style.display = ps.length ? 'block' : 'none';
+    } catch(e){}
+  }
+  // 참가자 입장 시: 목록 갱신 + (호스트) 학생 입장마다 자동 캡처(디바운스). 교사 수동 캡처(전체) 이후엔 멈춤.
+  var _joinCapTimer = null;
+  function _onParticipantJoined(){
+    renderParticipants();
+    if (isHost && !fullCaptured) {
+      if (_joinCapTimer) clearTimeout(_joinCapTimer);
+      _joinCapTimer = setTimeout(function(){ if (!fullCaptured) hostCapture(); }, 4000);
+    }
+  }
+  api.addEventListener('participantJoined', _onParticipantJoined);
+  api.addEventListener('participantLeft', renderParticipants);
+  api.addEventListener('displayNameChange', renderParticipants);
+  setInterval(renderParticipants, 5000);   // 안전망(이벤트 누락 대비)
+
+  api.addEventListener('videoConferenceJoined', function (ev) {
+    try { myId = (ev && ev.id) || ''; } catch(e){}
+    renderParticipants();
+    if (isHost) {
+      capBtn.style.display = '';
+      try { api.executeCommand('setTileView', true); } catch(e){}
+      setStatus('수업 진행 중 · 📸로 전체 화면 캡처');
+      setTimeout(hostCapture, 45000);   // 45초 후 자동(부분) 캡처 — 이후 📸 누르면 전체 캡처로 덮어씀
+    } else {
+      record('joinLiveSession', { studentId:STUDENT_ID, studentName:NAME, dept:DEPT, grade:GRADE, cls:CLS });
+      setStatus('✓ 출석이 기록되었습니다');
+      capTimer = setTimeout(stuCaptureTiled, 30000);
+    }
+  });
+  api.addEventListener('readyToClose', leave);
+
+  // ── 허용창 없는 캡처 ──
+  //  화면공유(getDisplayMedia)는 브라우저 허용창이 강제로 떠서 사용하지 않음.
+  //  대신 참가자를 한 명씩 큰 화면으로 바꿔가며 captureLargeVideoScreenshot로 프레임을 모아
+  //  하나의 격자(이름 라벨 포함)로 합성한다. → 허용창 없이 전체 참가자 캡처.
+  function _wait(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+  function _nowKST(){ var k = new Date(Date.now()+9*3600*1000), p = function(n){ return ('0'+n).slice(-2); };
+    return k.getUTCFullYear()+'-'+p(k.getUTCMonth()+1)+'-'+p(k.getUTCDate())+' '+p(k.getUTCHours())+':'+p(k.getUTCMinutes()); }
+  function _loadImg(src){ return new Promise(function(res){ if(!src){res(null);return;} var im = new Image(); im.onload=function(){res(im);}; im.onerror=function(){res(null);}; im.src=src; }); }
+
+  async function captureGridComposite(){
+    var ps = (api.getParticipantsInfo && api.getParticipantsInfo()) || [];
+    if (!ps.length) {   // 참가자 정보 없으면 단순 캡처
+      var r0 = await api.captureLargeVideoScreenshot().catch(function(){ return null; });
+      return r0 && r0.dataURL ? r0.dataURL : '';
+    }
+    ps = ps.slice(0, 16);   // 최대 16명(4x4)
+    var shots = [];
+    for (var i = 0; i < ps.length; i++) {
+      try { if (api.setLargeVideoParticipant) api.setLargeVideoParticipant(ps[i].participantId); else api.pinParticipant && api.pinParticipant(ps[i].participantId); } catch(e){}
+      await _wait(550);
+      var r = await api.captureLargeVideoScreenshot().catch(function(){ return null; });
+      shots.push({ name: ps[i].displayName || ps[i].formattedDisplayName || '참가자', url: r && r.dataURL });
+    }
+    try { api.executeCommand('setTileView', true); } catch(e){}   // 다시 전체 보기로 복귀
+    // 격자 합성
+    var n = shots.length, cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n/cols);
+    var cw = 320, ch = 200, pad = 6, hdr = 46;
+    var canvas = document.createElement('canvas');
+    canvas.width = cols*cw + (cols+1)*pad;
+    canvas.height = hdr + rows*ch + (rows+1)*pad;
+    var ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#0b1020'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = '#e8edff'; ctx.font = 'bold 18px sans-serif'; ctx.textBaseline = 'middle';
+    ctx.fillText('IsuUp 화상수업 · ' + (TITLE||'') + (SUBJECT?(' ('+SUBJECT+')'):'') + ' · 참여자 ' + n + '명 · ' + _nowKST(), 12, hdr/2);
+    for (var k = 0; k < n; k++) {
+      var gx = pad + (k%cols)*(cw+pad), gy = hdr + pad + Math.floor(k/cols)*(ch+pad);
+      ctx.fillStyle = '#1a2238'; ctx.fillRect(gx, gy, cw, ch);
+      var img = await _loadImg(shots[k].url);
+      if (img) {
+        var ar = img.width/img.height, car = cw/ch, sw, sh, sx, sy;
+        if (ar > car) { sh = img.height; sw = sh*car; sx = (img.width-sw)/2; sy = 0; }
+        else { sw = img.width; sh = sw/car; sx = 0; sy = (img.height-sh)/2; }
+        ctx.drawImage(img, sx, sy, sw, sh, gx, gy, cw, ch);
+      } else {
+        ctx.fillStyle = '#2dd4bf'; ctx.font = 'bold 42px sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText((shots[k].name||'·').slice(0,1), gx+cw/2, gy+ch/2-8); ctx.textAlign = 'left';
+      }
+      ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(gx, gy+ch-24, cw, 24);
+      ctx.fillStyle = '#fff'; ctx.font = '13px sans-serif'; ctx.textBaseline = 'middle';
+      ctx.fillText(shots[k].name||'참가자', gx+8, gy+ch-12);
+    }
+    return canvas.toDataURL('image/jpeg', 0.82);
+  }
+
+  // 자동 캡처(45초) — 허용창 없는 단순 캡처(대표 영상). 교사가 📸 누르면 전체 격자로 덮어씀.
+  function hostCapture(){
+    if (fullCaptured) return;
+    try { api.executeCommand('setTileView', true); } catch(e){}
+    setTimeout(function(){
+      try {
+        api.captureLargeVideoScreenshot().then(function(r){
+          if (fullCaptured) return;
+          if (r && r.dataURL){ record('saveLiveScreenshot', { studentId:'CLASS', scope:'session', base64:r.dataURL }); }
+        }).catch(function(){});
+      } catch(e){}
+    }, 1200);
+  }
+
+  // 전체 화면 캡처(📸) — 허용창 없이 참가자별 프레임을 격자로 합성(이름 포함). 잠시 화면이 전환됨.
+  async function captureTabFull(){
+    renderParticipants();
+    setStatus('전체 참가자 캡처 중… (잠시 화면이 전환됩니다)');
+    try {
+      var durl = await captureGridComposite();
+      if (durl){
+        record('saveLiveScreenshot', { studentId:'CLASS', scope:'session', base64:durl });
+        fullCaptured = true;                       // 이후 자동 캡처가 덮어쓰지 않음 → 이 수동 캡처가 최종
+        setStatus('✓ 전체 참가자 캡처 완료 (이수확인서 첨부)');
+        showCapPreview(durl);                       // 캡처 결과 팝업 미리보기
+      } else setStatus('캡처할 화면이 없습니다(참가자 영상 필요).');
+    } catch(e){ setStatus('캡처 처리 중 오류. 📸로 다시 시도해주세요.'); }
+  }
+  // 수동 캡처 결과 팝업 미리보기
+  function showCapPreview(dataUrl){
+    var ov = document.getElementById('capPreview');
+    if (!ov){
+      ov = document.createElement('div'); ov.id = 'capPreview';
+      ov.style.cssText = 'position:fixed;inset:0;z-index:50;background:rgba(0,0,0,0.78);display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;padding:18px';
+      document.body.appendChild(ov);
+    }
+    ov.innerHTML =
+      '<div style="color:#fff;font-weight:800;font-size:15px">✓ 캡처 완료 — 이수확인서에 첨부됩니다 (최종 사진)</div>' +
+      '<img src="' + dataUrl + '" style="max-width:92%;max-height:74vh;border:2px solid #2dd4bf;border-radius:10px;box-shadow:0 12px 40px rgba(0,0,0,0.5)">' +
+      '<div style="display:flex;gap:10px">' +
+        '<button id="_capAgain" style="padding:10px 20px;border:1px solid rgba(255,255,255,0.3);border-radius:10px;background:rgba(255,255,255,0.08);color:#fff;font-weight:700;cursor:pointer">다시 캡처</button>' +
+        '<button id="_capClose" style="padding:10px 26px;border:none;border-radius:10px;background:#2dd4bf;color:#06231f;font-weight:800;cursor:pointer">닫기</button>' +
+      '</div>';
+    ov.style.display = 'flex';
+    document.getElementById('_capClose').onclick = function(){ ov.style.display = 'none'; };
+    document.getElementById('_capAgain').onclick = function(){ ov.style.display = 'none'; captureTabFull(); };
+  }
+  function stuCaptureTiled(){
+    try { api.executeCommand('setTileView', true); } catch(e){}
+    setTimeout(function(){
+      try { api.captureLargeVideoScreenshot().then(function(r){ if (r && r.dataURL) record('saveLiveScreenshot', { studentId:STUDENT_ID, base64:r.dataURL }); }).catch(function(){}); } catch(e){}
+    }, 1200);
+  }
+
+  function leave(){
+    if (left) return; left = true;
+    if (capTimer) clearTimeout(capTimer);
+    if (!isHost){ try { stuCaptureTiled(); } catch(e){} record('leaveLiveSession', { studentId:STUDENT_ID }); }
+    try { if (_shareStream) { _shareStream.getTracks().forEach(function(t){ t.stop(); }); _shareStream = null; } } catch(e){}
+    try { api.dispose(); } catch(e){}
+    setStatus('수업에서 나갔습니다');
+    setTimeout(function(){ try { window.close(); } catch(e){} try { location.href = 'about:blank'; } catch(e){} }, 700);
+  }
+
+  // 창 닫힘/새로고침 시 퇴장 기록 (sendBeacon = 언로드 중에도 전송 보장)
+  window.addEventListener('pagehide', function(){
+    if (!isHost && !left){
+      try {
+        var body = JSON.stringify({ action:'leaveLiveSession', token:TOKEN, schoolCode:SC, sessionId:SID, studentId:STUDENT_ID });
+        if (navigator.sendBeacon) navigator.sendBeacon(BACKEND, new Blob([body], { type:'text/plain;charset=utf-8' }));
+      } catch(e){}
+    }
+  });
+
+  capBtn.addEventListener('click', captureTabFull);
+  outBtn.addEventListener('click', leave);
+})();
+</script>
+</body>
+</html>
